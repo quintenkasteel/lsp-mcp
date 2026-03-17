@@ -1,0 +1,53 @@
+# lsp-mcp.toml — copy this to your project root and edit as needed.
+#
+# Each [[servers]] block configures one language server.
+# The server must speak LSP over stdio (most do by default).
+
+# Rust — rust-analyzer
+[[servers]]
+name       = "rust"
+command    = ["rust-analyzer"]
+extensions = [".rs"]
+root_markers = ["Cargo.toml"]
+
+# TypeScript / JavaScript — typescript-language-server
+[[servers]]
+name       = "typescript"
+command    = ["typescript-language-server", "--stdio"]
+extensions = [".ts", ".tsx", ".js", ".jsx"]
+root_markers = ["package.json", "tsconfig.json"]
+
+# Python — pyright
+[[servers]]
+name       = "python"
+command    = ["pyright-langserver", "--stdio"]
+extensions = [".py", ".pyw"]
+root_markers = ["pyproject.toml", "setup.py", "setup.cfg"]
+
+# Haskell — haskell-language-server
+[[servers]]
+name       = "haskell"
+command    = ["haskell-language-server-wrapper", "--lsp"]
+extensions = [".hs", ".lhs"]
+root_markers = ["*.cabal", "stack.yaml", "hie.yaml"]
+
+# Go — gopls
+[[servers]]
+name       = "go"
+command    = ["gopls"]
+extensions = [".go"]
+root_markers = ["go.mod"]
+
+# C / C++ — clangd
+[[servers]]
+name       = "cpp"
+command    = ["clangd"]
+extensions = [".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"]
+root_markers = ["compile_commands.json", "CMakeLists.txt"]
+
+# Canopy — canopy-lsp (this project's own language!)
+[[servers]]
+name       = "canopy"
+command    = ["canopy-lsp", "--stdio"]
+extensions = [".can"]
+root_markers = ["canopy.json"]
