@@ -170,6 +170,26 @@ pub fn all_tools() -> Vec<Tool> {
             }),
             output_schema: text_out(),
         },
+        Tool {
+            name: "execute_command",
+            description: "Execute a code action or workspace command via the language server. \
+                          Use code_actions to list available commands, then call this tool with \
+                          the command identifier to apply it. Returns any workspace edits produced.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "file":      { "type": "string", "description": "Any file in the project (identifies the language server)" },
+                    "command":   { "type": "string", "description": "Command identifier (from code_actions output)" },
+                    "arguments": {
+                        "type": "array",
+                        "description": "Command arguments (optional)",
+                        "items": {},
+                    },
+                },
+                "required": ["file", "command"],
+            }),
+            output_schema: text_out(),
+        },
     ]
 }
 
@@ -235,6 +255,7 @@ pub async fn call(
         "format_document" => format_document(args, pool, doc_cache, workspace).await,
         "code_actions" => code_actions(args, pool, doc_cache, workspace).await,
         "call_hierarchy" => call_hierarchy(args, pool, doc_cache, workspace).await,
+        "execute_command" => execute_command(args, pool, doc_cache, workspace).await,
         unknown => bail!("Unknown tool: {unknown}"),
     }
 }
@@ -494,8 +515,7 @@ async fn diagnostics(
             Ok(r) => r["items"].as_array().cloned().unwrap_or_default(),
             Err(_) => {
                 // Fall back to push diagnostics cached from publishDiagnostics.
-                let map = client.diagnostics.lock().await;
-                map.get(&ctx.uri).cloned().unwrap_or_default()
+                client.diagnostics.get(&ctx.uri).await.unwrap_or_default()
             }
         };
 
@@ -643,10 +663,7 @@ async fn code_actions(
     let ctx = pos_ctx(args, pool, doc_cache, workspace).await?;
     let client = ctx.client_arc.lock().await;
 
-    let diags = {
-        let map = client.diagnostics.lock().await;
-        map.get(&ctx.uri).cloned().unwrap_or_default()
-    };
+    let diags = client.diagnostics.get(&ctx.uri).await.unwrap_or_default();
 
     let range_diags: Vec<&Value> = diags
         .iter()
@@ -704,7 +721,7 @@ async fn call_hierarchy(
         .filter(|a| !a.is_empty())
         .context("No callable symbol found at this position.")?;
 
-    let item = &item_arr[0];
+    let item = item_arr.first().context("no call hierarchy items")?;
 
     let (method, is_outgoing) = match direction {
         "outgoing" => ("callHierarchy/outgoingCalls", true),
@@ -721,6 +738,42 @@ async fn call_hierarchy(
     } else {
         format::incoming_calls(&calls)
     })
+}
+
+async fn execute_command(
+    args: &Value,
+    pool: &LspPool,
+    doc_cache: &DocumentCache,
+    workspace: &Path,
+) -> Result<String> {
+    let command = args["command"]
+        .as_str()
+        .context("Missing required argument: command")?
+        .to_string();
+    let arguments = args.get("arguments").cloned().unwrap_or(json!([]));
+
+    // Validate the file path to identify the correct LSP server.
+    let path = validated_path(args, workspace)?;
+    let (client_arc, language_id, server_name) = client_for_path(&path, pool).await?;
+
+    let uri = {
+        let client = client_arc.lock().await;
+        client.ensure_open(&path, &language_id, &server_name, doc_cache).await?
+    };
+
+    let client = client_arc.lock().await;
+    let result = client
+        .request(
+            "workspace/executeCommand",
+            json!({
+                "command": command,
+                "arguments": arguments,
+            }),
+        )
+        .await
+        .with_context(|| format!("executeCommand '{command}' failed for {uri}"))?;
+
+    Ok(format::execute_command_result(&result, &command))
 }
 
 // ---------------------------------------------------------------------------

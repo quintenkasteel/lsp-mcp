@@ -4,12 +4,12 @@ version     = "0.1.0"
 edition     = "2021"
 description = "LSP to MCP bridge — connect any language server to Claude and other AI agents"
 license     = "MIT OR Apache-2.0"
-repository  = "https://github.com/quinten-janssen/lsp-mcp"
-homepage    = "https://github.com/quinten-janssen/lsp-mcp"
+repository  = "https://github.com/quintenkasteel/lsp-mcp"
+homepage    = "https://github.com/quintenkasteel/lsp-mcp"
 keywords    = ["mcp", "lsp", "language-server", "code-intelligence", "ai-agent"]
 categories  = ["development-tools", "command-line-utilities"]
 readme      = "README.md"
-documentation = "https://github.com/quinten-janssen/lsp-mcp#readme"
+documentation = "https://github.com/quintenkasteel/lsp-mcp#readme"
 
 [[bin]]
 name = "lsp-mcp"

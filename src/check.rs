@@ -4,14 +4,17 @@
 //! 1. Config file is valid TOML and parses correctly.
 //! 2. Each configured server's binary exists in PATH.
 //! 3. File extension mappings are non-overlapping.
-//! 4. Reports a summary with pass/fail for each server.
+//! 4. Each server responds to an LSP `initialize` handshake within 10 seconds.
+//! 5. Reports a summary with pass/fail for each server.
 
 use anyhow::Result;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::config::Config;
 use crate::init::is_in_path;
+use crate::lsp::LspClient;
 
 /// Run the check command.
 ///
@@ -47,6 +50,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
     // Check 3: binary availability + extension conflicts
     let mut ext_map: HashMap<String, String> = HashMap::new();
     let mut failures = 0usize;
+    let mut servers_to_probe: Vec<&crate::config::ServerConfig> = Vec::new();
 
     for server in &cfg.servers {
         let binary = server.command.first().map(|s| s.as_str()).unwrap_or("");
@@ -62,14 +66,13 @@ pub async fn run(config_path: &Path) -> Result<()> {
                 "  ✓  [{name}] binary found: {binary}",
                 name = server.name
             );
+            servers_to_probe.push(server);
         } else {
             eprintln!(
                 "  ✗  [{name}] binary not found in PATH: {binary}",
                 name = server.name
             );
-            eprintln!(
-                "     Install it or correct the 'command' in lsp-mcp.toml."
-            );
+            eprintln!("     Install it or correct the 'command' in lsp-mcp.toml.");
             failures += 1;
         }
 
@@ -92,6 +95,51 @@ pub async fn run(config_path: &Path) -> Result<()> {
                 "  ⚠  [{name}] has no 'extensions' — it will never be selected",
                 name = server.name
             );
+        }
+    }
+
+    // Check 4: live LSP handshake for each server whose binary was found.
+    // Uses the current working directory as a throw-away workspace root.
+    if !servers_to_probe.is_empty() {
+        eprintln!();
+        eprintln!("Live connectivity check (LSP initialize handshake):");
+        let workspace = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/tmp"));
+
+        for server in &servers_to_probe {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                LspClient::start(server, &workspace),
+            )
+            .await
+            {
+                Ok(Ok(mut client)) => {
+                    eprintln!(
+                        "  ✓  [{name}] LSP initialize handshake OK",
+                        name = server.name
+                    );
+                    // Attempt graceful shutdown; ignore errors during check.
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        client.graceful_shutdown(),
+                    )
+                    .await;
+                }
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "  ✗  [{name}] LSP initialize failed: {e}",
+                        name = server.name
+                    );
+                    failures += 1;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "  ✗  [{name}] LSP initialize timed out (10s)",
+                        name = server.name
+                    );
+                    failures += 1;
+                }
+            }
         }
     }
 

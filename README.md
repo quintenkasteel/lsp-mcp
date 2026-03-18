@@ -1,4 +1,4 @@
-[![CI](https://github.com/quinten-janssen/lsp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/quinten-janssen/lsp-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/quintenkasteel/lsp-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/quintenkasteel/lsp-mcp/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/lsp-mcp)](https://crates.io/crates/lsp-mcp)
 [![Downloads](https://img.shields.io/crates/d/lsp-mcp)](https://crates.io/crates/lsp-mcp)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE)
@@ -28,14 +28,14 @@ cargo install lsp-mcp
 Or build from source:
 
 ```sh
-git clone https://github.com/quinten-janssen/lsp-mcp
+git clone https://github.com/quintenkasteel/lsp-mcp
 cd lsp-mcp
 cargo build --release
 # binary at: target/release/lsp-mcp
 ```
 
 Pre-built binaries for Linux, macOS (Intel + Apple Silicon), and Windows are attached
-to each [GitHub Release](https://github.com/quinten-janssen/lsp-mcp/releases).
+to each [GitHub Release](https://github.com/quintenkasteel/lsp-mcp/releases).
 
 ## Quick Start
 

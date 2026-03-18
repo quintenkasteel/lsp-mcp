@@ -12,6 +12,8 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tracing::Instrument as _;
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::document::DocumentCache;
@@ -21,6 +23,9 @@ use crate::tools;
 const PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// Start the MCP server loop, reading from stdin and writing to stdout.
+///
+/// Runs until the host disconnects (EOF on stdin), then shuts down all LSP
+/// servers gracefully before returning.
 pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
     let pool = LspPool::new(config, workspace.clone());
     let doc_cache = DocumentCache::new();
@@ -37,6 +42,8 @@ pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
         let n = reader.read_line(&mut line).await?;
         if n == 0 {
             // EOF — host closed the connection.
+            tracing::info!("MCP host disconnected, shutting down LSP servers");
+            pool.shutdown().await;
             break;
         }
 
@@ -74,7 +81,22 @@ pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
 
             "tools/call" => {
                 let params = msg.get("params").cloned().unwrap_or(json!({}));
-                Some(handle_tool_call(&id, &params, &pool, &doc_cache, &workspace).await)
+                let request_id = Uuid::new_v4().to_string();
+                let tool_name = params
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let span = tracing::info_span!(
+                    "tool_call",
+                    request_id = %request_id,
+                    tool = %tool_name,
+                );
+                Some(
+                    handle_tool_call(&id, &params, &pool, &doc_cache, &workspace)
+                        .instrument(span)
+                        .await,
+                )
             }
 
             other if is_notification => {
@@ -181,7 +203,7 @@ async fn handle_tool_call(
 
     match tools::call(name, &args, pool, doc_cache, workspace).await {
         Ok(text) => {
-            // Return both text content and structured content.
+            tracing::info!(tool = %name, "Tool call succeeded");
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -194,7 +216,7 @@ async fn handle_tool_call(
         }
         Err(e) => {
             let msg = format!("{e:#}");
-            tracing::warn!("Tool '{name}' error: {msg}");
+            tracing::warn!(tool = %name, "Tool call error: {msg}");
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -228,6 +250,7 @@ fn tool_title(name: &str) -> &'static str {
         "format_document" => "Format File",
         "code_actions" => "List Code Actions",
         "call_hierarchy" => "Call Hierarchy",
+        "execute_command" => "Apply Code Action",
         _ => "LSP Tool",
     }
 }

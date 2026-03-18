@@ -5,7 +5,7 @@ Thank you for your interest in contributing!
 ## Building
 
 ```sh
-git clone https://github.com/quinten-janssen/lsp-mcp
+git clone https://github.com/quintenkasteel/lsp-mcp
 cd lsp-mcp
 cargo build
 ```

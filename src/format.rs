@@ -295,22 +295,35 @@ fn symbol_kind(kind: u64) -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// Format a `workspace/symbol` response.
+///
+/// Handles the `_truncated` sentinel appended by `tools::workspace_symbols`
+/// when the server returns more than 200 results, rendering a human-readable
+/// truncation notice instead of displaying the sentinel as a symbol.
 pub fn workspace_symbols(result: &Value) -> String {
     let arr = match result.as_array() {
         Some(a) if !a.is_empty() => a,
         _ => return "No symbols found.".to_string(),
     };
 
-    let mut lines = vec![format!("**Found {} symbol(s)**:", arr.len())];
+    // The last element may be a truncation sentinel added by tools.rs.
+    let (syms, truncated_count): (&[Value], Option<u64>) =
+        match arr.last().and_then(|last| last.get("_truncated")).and_then(|v| v.as_u64()) {
+            Some(n) => (&arr[..arr.len() - 1], Some(n)),
+            None => (arr.as_slice(), None),
+        };
 
-    for sym in arr {
+    if syms.is_empty() {
+        return "No symbols found.".to_string();
+    }
+
+    let mut lines = vec![format!("**Found {} symbol(s)**:", syms.len())];
+
+    for sym in syms {
         let name = sym["name"].as_str().unwrap_or("?");
         let kind = symbol_kind(sym["kind"].as_u64().unwrap_or(0));
 
         // WorkspaceSymbol has `location` which can be Location or { uri }
-        let uri = sym["location"]["uri"]
-            .as_str()
-            .unwrap_or("");
+        let uri = sym["location"]["uri"].as_str().unwrap_or("");
         let file = uri_to_path(uri).unwrap_or_else(|_| uri.to_string());
         let line = sym["location"]["range"]["start"]["line"]
             .as_u64()
@@ -325,6 +338,14 @@ pub fn workspace_symbols(result: &Value) -> String {
             .unwrap_or_default();
 
         lines.push(format!("  {kind} {name}{container} — {file}:{line}"));
+    }
+
+    if let Some(n) = truncated_count {
+        lines.push(String::new());
+        lines.push(format!(
+            "*... and {n} more result(s) not shown (limit: 200). \
+             Refine your query to see fewer results.*"
+        ));
     }
 
     lines.join("\n")
@@ -583,12 +604,39 @@ pub fn code_actions(result: &Value) -> String {
 
     lines.push(String::new());
     lines.push(
-        "*(To apply an action, ask the language server to execute it — \
-         lsp-mcp will add `execute_command` support in a future release.)*"
+        "*(To apply an action, use the `execute_command` tool with the \
+         command identifier shown above.)*"
             .to_string(),
     );
 
     lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Execute command result
+// ---------------------------------------------------------------------------
+
+/// Format the result of `workspace/executeCommand`.
+///
+/// If the server returned a `WorkspaceEdit` (indicated by `changes` or
+/// `documentChanges`), delegates to `workspace_edit` for a human-readable
+/// diff. Otherwise returns the raw JSON result for the LLM to interpret.
+pub fn execute_command_result(result: &Value, command: &str) -> String {
+    if result.is_null() {
+        return format!("Command `{command}` executed successfully (no output).");
+    }
+
+    // Check if the result looks like a WorkspaceEdit.
+    if result.get("changes").is_some() || result.get("documentChanges").is_some() {
+        let edit_summary = workspace_edit(result, command);
+        return format!("**Command `{command}` produced workspace changes:**\n\n{edit_summary}");
+    }
+
+    // Generic result — return pretty-printed JSON.
+    match serde_json::to_string_pretty(result) {
+        Ok(pretty) => format!("Command `{command}` result:\n```json\n{pretty}\n```"),
+        Err(_) => format!("Command `{command}` returned: {result}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
