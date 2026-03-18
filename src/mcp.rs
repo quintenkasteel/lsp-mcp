@@ -1,13 +1,12 @@
 //! MCP server over stdio.
 //!
-//! Implements the Model Context Protocol (2024-11-05) transport layer over
-//! stdio. Messages are newline-delimited JSON-RPC 2.0 objects — one per line.
+//! Implements the Model Context Protocol (2025-03-26) transport layer over
+//! stdio. Messages are newline-delimited JSON-RPC 2.0 objects.
 //!
-//! Handles:
-//! - `initialize` / `initialized` — capability negotiation
-//! - `ping` — keepalive
-//! - `tools/list` — return the tool registry
-//! - `tools/call` — dispatch to a tool handler
+//! Protocol version 2025-03-26 features used:
+//! - `outputSchema` in tool definitions (structured tool output)
+//! - `structuredContent` in tool results
+//! - `title` field on tools (human-friendly display name)
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -19,6 +18,8 @@ use crate::document::DocumentCache;
 use crate::pool::LspPool;
 use crate::tools;
 
+const PROTOCOL_VERSION: &str = "2025-03-26";
+
 /// Start the MCP server loop, reading from stdin and writing to stdout.
 pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
     let pool = LspPool::new(config, workspace);
@@ -29,7 +30,7 @@ pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
     let mut reader = BufReader::new(stdin);
     let mut line = String::new();
 
-    tracing::info!("lsp-mcp ready — reading MCP messages from stdin");
+    tracing::info!("lsp-mcp MCP server ready (protocol {})", PROTOCOL_VERSION);
 
     loop {
         line.clear();
@@ -48,47 +49,35 @@ pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("Failed to parse MCP message: {e}");
-                let err = error_response(Value::Null, -32700, "Parse error", None);
-                write_response(&mut stdout, &err).await?;
+                let err = error_response(Value::Null, -32700, "Parse error");
+                write_line(&mut stdout, &err).await?;
                 continue;
             }
         };
 
         let id = msg.get("id").cloned().unwrap_or(Value::Null);
-        let method = msg
-            .get("method")
-            .and_then(|m| m.as_str())
-            .unwrap_or("");
-
-        // Notifications have no id — no response needed.
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let is_notification = msg.get("id").is_none();
 
         let response: Option<Value> = match method {
-            "notifications/initialized" | "initialized" => {
-                // Client notification — no response.
-                None
+            // Lifecycle notifications — no response.
+            "notifications/initialized" | "initialized" | "notifications/cancelled" => None,
+
+            "initialize" => {
+                let params = msg.get("params").cloned().unwrap_or(json!({}));
+                Some(handle_initialize(&id, &params))
             }
 
-            "initialize" => Some(handle_initialize(&id)),
-
-            "ping" => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {},
-            })),
+            "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
 
             "tools/list" => Some(handle_tools_list(&id)),
 
             "tools/call" => {
                 let params = msg.get("params").cloned().unwrap_or(json!({}));
-                Some(
-                    handle_tool_call(&id, &params, &pool, &doc_cache)
-                        .await,
-                )
+                Some(handle_tool_call(&id, &params, &pool, &doc_cache).await)
             }
 
             other if is_notification => {
-                // Unknown notifications are silently ignored per spec.
                 tracing::debug!("Ignoring unknown notification: {other}");
                 None
             }
@@ -97,12 +86,11 @@ pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
                 id,
                 -32601,
                 &format!("Method not found: {other}"),
-                None,
             )),
         };
 
         if let Some(resp) = response {
-            write_response(&mut stdout, &resp).await?;
+            write_line(&mut stdout, &resp).await?;
         }
     }
 
@@ -113,22 +101,37 @@ pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
 // Handlers
 // ---------------------------------------------------------------------------
 
-fn handle_initialize(id: &Value) -> Value {
+fn handle_initialize(id: &Value, params: &Value) -> Value {
+    // Echo back the client's requested protocol version if it's compatible,
+    // otherwise use our supported version.
+    let client_version = params
+        .get("protocolVersion")
+        .and_then(|v| v.as_str())
+        .unwrap_or(PROTOCOL_VERSION);
+
+    let negotiated = if client_version >= "2024-11-05" {
+        PROTOCOL_VERSION
+    } else {
+        client_version
+    };
+
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": {
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": negotiated,
             "capabilities": {
                 "tools": { "listChanged": false },
             },
             "serverInfo": {
                 "name": "lsp-mcp",
+                "title": "LSP to MCP Bridge",
                 "version": env!("CARGO_PKG_VERSION"),
             },
-            "instructions": "lsp-mcp bridges language servers to MCP. \
-                Use 'tools/list' to see available tools. All tools require a 'file' \
-                argument pointing to the source file. Lines and columns are 1-indexed.",
+            "instructions": "lsp-mcp connects language servers to MCP. \
+                All tools require a 'file' argument (path to a source file). \
+                Line and column numbers are 1-indexed. \
+                Run `lsp-mcp check` to verify your configuration.",
         },
     })
 }
@@ -139,8 +142,10 @@ fn handle_tools_list(id: &Value) -> Value {
         .map(|t| {
             json!({
                 "name": t.name,
+                "title": tool_title(t.name),
                 "description": t.description,
                 "inputSchema": t.input_schema,
+                "outputSchema": t.output_schema,
             })
         })
         .collect();
@@ -148,9 +153,7 @@ fn handle_tools_list(id: &Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "result": {
-            "tools": tool_list,
-        },
+        "result": { "tools": tool_list },
     })
 }
 
@@ -162,35 +165,33 @@ async fn handle_tool_call(
 ) -> Value {
     let name = match params.get("name").and_then(|n| n.as_str()) {
         Some(n) => n,
-        None => {
-            return error_response(id.clone(), -32602, "Missing tool name", None);
-        }
+        None => return error_response(id.clone(), -32602, "Missing tool name"),
     };
 
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or(json!({}));
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
     match tools::call(name, &args, pool, doc_cache).await {
-        Ok(text) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "content": [{ "type": "text", "text": text }],
-                "isError": false,
-            },
-        }),
-        Err(e) => {
-            tracing::warn!("Tool '{name}' failed: {e:#}");
+        Ok(text) => {
+            // Return both text content and structured content.
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "content": [{
-                        "type": "text",
-                        "text": format!("Error: {e:#}"),
-                    }],
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": { "text": text },
+                    "isError": false,
+                },
+            })
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            tracing::warn!("Tool '{name}' error: {msg}");
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{ "type": "text", "text": format!("Error: {msg}") }],
+                    "structuredContent": { "text": format!("Error: {msg}") },
                     "isError": true,
                 },
             })
@@ -199,29 +200,42 @@ async fn handle_tool_call(
 }
 
 // ---------------------------------------------------------------------------
-// Transport helpers
+// Helpers
 // ---------------------------------------------------------------------------
 
-/// Write a JSON-RPC response as a single newline-terminated line.
-async fn write_response(
-    stdout: &mut tokio::io::Stdout,
-    response: &Value,
-) -> Result<()> {
-    let mut bytes = serde_json::to_vec(response)?;
+/// Human-friendly display name for each tool (used by MCP clients in their UI).
+fn tool_title(name: &str) -> &'static str {
+    match name {
+        "hover" => "Get Type Info",
+        "definition" => "Go to Definition",
+        "references" => "Find All References",
+        "type_definition" => "Go to Type Definition",
+        "implementation" => "Find Implementations",
+        "diagnostics" => "Get Diagnostics",
+        "document_symbols" => "File Outline",
+        "workspace_symbols" => "Search Symbols",
+        "signature_help" => "Function Signature",
+        "rename" => "Preview Rename",
+        "format_document" => "Format File",
+        "code_actions" => "List Code Actions",
+        "call_hierarchy" => "Call Hierarchy",
+        _ => "LSP Tool",
+    }
+}
+
+/// Write a JSON value as a newline-terminated line to stdout.
+async fn write_line(stdout: &mut tokio::io::Stdout, value: &Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     stdout.write_all(&bytes).await?;
     stdout.flush().await?;
     Ok(())
 }
 
-fn error_response(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
-    let mut error = json!({ "code": code, "message": message });
-    if let Some(d) = data {
-        error["data"] = d;
-    }
+fn error_response(id: Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": error,
+        "error": { "code": code, "message": message },
     })
 }

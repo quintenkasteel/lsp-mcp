@@ -394,3 +394,389 @@ pub fn signature_help(result: &Value) -> String {
 
     lines.join("\n")
 }
+
+// ---------------------------------------------------------------------------
+// Workspace edit (rename result)
+// ---------------------------------------------------------------------------
+
+/// Format a `WorkspaceEdit` returned by `textDocument/rename`.
+///
+/// Describes all file changes that would result from a rename operation.
+pub fn workspace_edit(edit: &Value, new_name: &str) -> String {
+    if edit.is_null() {
+        return "No rename edits returned by the language server.".to_string();
+    }
+
+    let mut total_changes = 0usize;
+    let mut lines = vec![format!("**Rename → `{new_name}`**")];
+    lines.push(String::new());
+
+    // Handle `changes`: { uri: TextEdit[] }
+    if let Some(changes) = edit.get("changes").and_then(|c| c.as_object()) {
+        for (uri, edits) in changes {
+            let file = uri_to_path(uri).unwrap_or_else(|_| uri.clone());
+            let edit_count = edits.as_array().map(|a| a.len()).unwrap_or(0);
+            total_changes += edit_count;
+            lines.push(format!("  **{file}** — {edit_count} change(s)"));
+            if let Some(arr) = edits.as_array() {
+                for e in arr {
+                    let start_line = e["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
+                    let new_text = e["newText"].as_str().unwrap_or("?");
+                    lines.push(format!("    line {start_line}: → `{new_text}`"));
+                }
+            }
+        }
+    }
+
+    // Handle `documentChanges`: TextDocumentEdit[]
+    if let Some(doc_changes) = edit.get("documentChanges").and_then(|d| d.as_array()) {
+        for change in doc_changes {
+            // TextDocumentEdit or CreateFile/RenameFile/DeleteFile
+            if let Some(edits) = change.get("edits").and_then(|e| e.as_array()) {
+                let uri = change["textDocument"]["uri"].as_str().unwrap_or("?");
+                let file = uri_to_path(uri).unwrap_or_else(|_| uri.to_string());
+                total_changes += edits.len();
+                lines.push(format!("  **{file}** — {} change(s)", edits.len()));
+                for e in edits {
+                    let start_line = e["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
+                    let new_text = e["newText"].as_str().unwrap_or("?");
+                    lines.push(format!("    line {start_line}: → `{new_text}`"));
+                }
+            } else if change.get("kind").is_some() {
+                // File operation (CreateFile, RenameFile, DeleteFile)
+                let kind = change["kind"].as_str().unwrap_or("?");
+                let uri = change
+                    .get("uri")
+                    .or_else(|| change.get("newUri"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("?");
+                let file = uri_to_path(uri).unwrap_or_else(|_| uri.to_string());
+                lines.push(format!("  {kind}: {file}"));
+            }
+        }
+    }
+
+    if total_changes == 0 && lines.len() <= 2 {
+        return format!("Rename to `{new_name}` would make no changes.");
+    }
+
+    lines.insert(1, format!("Total: {total_changes} edit(s) across {} file(s)", lines.len().saturating_sub(2)));
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Format document (apply text edits)
+// ---------------------------------------------------------------------------
+
+/// Format the result of `textDocument/formatting`.
+///
+/// Returns the full formatted content of the file after applying all edits,
+/// or a summary if the content is large.
+pub fn format_document_edits(edits: &Value, original: &str) -> String {
+    let arr = match edits.as_array() {
+        Some(a) if !a.is_empty() => a,
+        _ => return "File is already correctly formatted (no changes needed).".to_string(),
+    };
+
+    // Apply edits to produce the formatted content.
+    // LSP edits must be applied in reverse order to avoid offset shifts.
+    let lines_orig: Vec<&str> = original.lines().collect();
+    let mut edits_sorted: Vec<&Value> = arr.iter().collect();
+    edits_sorted.sort_by(|a, b| {
+        let al = a["range"]["start"]["line"].as_u64().unwrap_or(0);
+        let bl = b["range"]["start"]["line"].as_u64().unwrap_or(0);
+        bl.cmp(&al) // reverse
+    });
+
+    // Build a mutable line buffer.
+    let mut result_lines: Vec<String> = lines_orig.iter().map(|l| l.to_string()).collect();
+
+    for edit in &edits_sorted {
+        let start_line = edit["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+        let start_char = edit["range"]["start"]["character"].as_u64().unwrap_or(0) as usize;
+        let end_line = edit["range"]["end"]["line"].as_u64().unwrap_or(0) as usize;
+        let end_char = edit["range"]["end"]["character"].as_u64().unwrap_or(0) as usize;
+        let new_text = edit["newText"].as_str().unwrap_or("");
+
+        if start_line == end_line {
+            // Single-line edit
+            if let Some(line) = result_lines.get_mut(start_line) {
+                let chars: Vec<char> = line.chars().collect();
+                let s = start_char.min(chars.len());
+                let e = end_char.min(chars.len());
+                let mut new_line: String = chars[..s].iter().collect();
+                new_line.push_str(new_text);
+                new_line.extend(chars[e..].iter());
+                *line = new_line;
+            }
+        } else {
+            // Multi-line edit: replace range with new_text lines
+            let new_lines: Vec<String> = new_text.lines().map(|l| l.to_string()).collect();
+            if end_line < result_lines.len() {
+                result_lines.splice(start_line..=end_line, new_lines);
+            }
+        }
+    }
+
+    let formatted = result_lines.join("\n");
+    let line_count = result_lines.len();
+    let change_count = arr.len();
+
+    if line_count > 100 {
+        format!(
+            "Formatted successfully: {change_count} edit(s) applied, {line_count} lines total.\n\
+             (Content truncated — file has been formatted but output is too large to display in full.)"
+        )
+    } else {
+        format!(
+            "Formatted ({change_count} edit(s) applied):\n\n```\n{formatted}\n```"
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Code actions
+// ---------------------------------------------------------------------------
+
+/// Format a `textDocument/codeAction` response.
+pub fn code_actions(result: &Value) -> String {
+    let arr = match result.as_array() {
+        Some(a) if !a.is_empty() => a,
+        _ => return "No code actions available at this position.".to_string(),
+    };
+
+    let mut lines = vec![format!("**{} code action(s) available**:", arr.len())];
+    lines.push(String::new());
+
+    for (i, action) in arr.iter().enumerate() {
+        // Can be Command or CodeAction
+        let title = action
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("(untitled)");
+        let kind = action
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .map(|k| format!(" [{k}]"))
+            .unwrap_or_default();
+        let disabled = action
+            .get("disabled")
+            .and_then(|d| d.get("reason"))
+            .and_then(|r| r.as_str())
+            .map(|r| format!(" *(disabled: {r})*"))
+            .unwrap_or_default();
+
+        lines.push(format!("  {}. `{title}`{kind}{disabled}", i + 1));
+
+        // Include diagnostics this action fixes, if present.
+        if let Some(diags) = action
+            .get("diagnostics")
+            .and_then(|d| d.as_array())
+            .filter(|d| !d.is_empty())
+        {
+            for d in diags {
+                let msg = d["message"].as_str().unwrap_or("");
+                lines.push(format!("     Fixes: {msg}"));
+            }
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(
+        "*(To apply an action, ask the language server to execute it — \
+         lsp-mcp will add `execute_command` support in a future release.)*"
+            .to_string(),
+    );
+
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Call hierarchy
+// ---------------------------------------------------------------------------
+
+/// Format the result of `callHierarchy/incomingCalls`.
+pub fn incoming_calls(items: &Value) -> String {
+    let arr = match items.as_array() {
+        Some(a) if !a.is_empty() => a,
+        _ => return "No incoming calls found.".to_string(),
+    };
+
+    let mut lines = vec![format!("**{} caller(s)**:", arr.len())];
+    for item in arr {
+        let caller = &item["from"];
+        let name = caller["name"].as_str().unwrap_or("?");
+        let kind = symbol_kind_number(caller["kind"].as_u64().unwrap_or(12));
+        let uri = caller["uri"].as_str().unwrap_or("");
+        let file = uri_to_path(uri).unwrap_or_else(|_| uri.to_string());
+        let line = caller["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
+
+        lines.push(format!("  {kind} **{name}** — {file}:{line}"));
+
+        // Show which ranges within the caller call this function.
+        if let Some(ranges) = item["fromRanges"].as_array() {
+            for r in ranges.iter().take(3) {
+                let call_line = r["start"]["line"].as_u64().unwrap_or(0) + 1;
+                lines.push(format!("    called at line {call_line}"));
+            }
+            if ranges.len() > 3 {
+                lines.push(format!("    ... and {} more call site(s)", ranges.len() - 3));
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Format the result of `callHierarchy/outgoingCalls`.
+pub fn outgoing_calls(items: &Value) -> String {
+    let arr = match items.as_array() {
+        Some(a) if !a.is_empty() => a,
+        _ => return "No outgoing calls found.".to_string(),
+    };
+
+    let mut lines = vec![format!("**Calls {} function(s)**:", arr.len())];
+    for item in arr {
+        let callee = &item["to"];
+        let name = callee["name"].as_str().unwrap_or("?");
+        let kind = symbol_kind_number(callee["kind"].as_u64().unwrap_or(12));
+        let uri = callee["uri"].as_str().unwrap_or("");
+        let file = uri_to_path(uri).unwrap_or_else(|_| uri.to_string());
+        let line = callee["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
+
+        lines.push(format!("  {kind} **{name}** — {file}:{line}"));
+
+        if let Some(ranges) = item["fromRanges"].as_array() {
+            for r in ranges.iter().take(3) {
+                let call_line = r["start"]["line"].as_u64().unwrap_or(0) + 1;
+                lines.push(format!("    called at line {call_line}"));
+            }
+            if ranges.len() > 3 {
+                lines.push(format!("    ... and {} more call site(s)", ranges.len() - 3));
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn symbol_kind_number(kind: u64) -> &'static str {
+    match kind {
+        5 => "class",
+        6 => "method",
+        9 => "constructor",
+        12 => "fn",
+        _ => "symbol",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hover_null_returns_message() {
+        let s = hover(&json!(null));
+        assert!(s.contains("No hover"));
+    }
+
+    #[test]
+    fn hover_markup_content() {
+        let s = hover(&json!({
+            "contents": { "kind": "markdown", "value": "```rust\nfn foo() -> i32\n```\nDoes foo." }
+        }));
+        assert!(s.contains("foo"));
+        assert!(s.contains("Does foo"));
+    }
+
+    #[test]
+    fn hover_array_marked_strings() {
+        let s = hover(&json!({
+            "contents": [
+                { "language": "rust", "value": "fn bar()" },
+                "Some docs"
+            ]
+        }));
+        assert!(s.contains("bar"));
+        assert!(s.contains("Some docs"));
+    }
+
+    #[test]
+    fn diagnostics_empty() {
+        let s = diagnostics(&[], Some("main.rs"));
+        assert!(s.contains("No diagnostics"));
+    }
+
+    #[test]
+    fn diagnostics_with_error() {
+        let s = diagnostics(
+            &[json!({
+                "severity": 1,
+                "range": { "start": { "line": 4, "character": 2 }, "end": { "line": 4, "character": 10 } },
+                "message": "type mismatch",
+                "source": "rustc"
+            })],
+            Some("lib.rs"),
+        );
+        assert!(s.contains("ERROR"));
+        assert!(s.contains("5:")); // 1-indexed
+        assert!(s.contains("type mismatch"));
+        assert!(s.contains("[rustc]"));
+    }
+
+    #[test]
+    fn document_symbols_empty() {
+        let s = document_symbols(&json!(null), None);
+        assert!(s.contains("No symbols"));
+    }
+
+    #[test]
+    fn document_symbols_list() {
+        let s = document_symbols(
+            &json!([
+                {
+                    "name": "main",
+                    "kind": 12,
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 5, "character": 1 } }
+                }
+            ]),
+            Some("main.rs"),
+        );
+        assert!(s.contains("main"));
+        assert!(s.contains("fn Function"));
+    }
+
+    #[test]
+    fn workspace_edit_null() {
+        let s = workspace_edit(&json!(null), "new_name");
+        assert!(s.contains("No rename edits"));
+    }
+
+    #[test]
+    fn code_actions_empty() {
+        let s = code_actions(&json!([]));
+        assert!(s.contains("No code actions"));
+    }
+
+    #[test]
+    fn code_actions_with_items() {
+        let s = code_actions(&json!([
+            { "title": "Add missing import", "kind": "quickfix" },
+            { "title": "Inline variable", "kind": "refactor.inline" }
+        ]));
+        assert!(s.contains("2 code action(s)"));
+        assert!(s.contains("Add missing import"));
+        assert!(s.contains("quickfix"));
+    }
+
+    #[test]
+    fn format_document_no_edits() {
+        let s = format_document_edits(&json!([]), "fn main() {}");
+        assert!(s.contains("already correctly formatted"));
+    }
+}

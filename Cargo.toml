@@ -1,10 +1,18 @@
 [package]
-name = "lsp-mcp"
-version = "0.1.0"
-edition = "2021"
+name        = "lsp-mcp"
+version     = "0.1.0"
+edition     = "2021"
 description = "LSP to MCP bridge — connect any language server to Claude and other AI agents"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/quinten/lsp-mcp"
+license     = "MIT OR Apache-2.0"
+repository  = "https://github.com/quinten-janssen/lsp-mcp"
+homepage    = "https://github.com/quinten-janssen/lsp-mcp"
+keywords    = ["mcp", "lsp", "language-server", "ai", "claude"]
+categories  = ["development-tools", "command-line-utilities"]
+readme      = "README.md"
+
+[[bin]]
+name = "lsp-mcp"
+path = "src/main.rs"
 
 [dependencies]
 anyhow    = "1"
@@ -18,3 +26,9 @@ toml      = "1"
 tracing   = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url       = "2"
+
+[profile.release]
+opt-level = 3
+lto       = true
+strip     = true
+codegen-units = 1
