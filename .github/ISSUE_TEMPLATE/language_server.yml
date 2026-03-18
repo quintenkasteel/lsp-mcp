@@ -1,0 +1,69 @@
+name: Add Language Server
+description: Request or contribute support for a new language server in `lsp-mcp init`
+labels: [language-server]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Adding a language server to the auto-detect list (`lsp-mcp init`) means users
+        can get up and running without manual config editing. Fill in the details below.
+
+  - type: input
+    id: language
+    attributes:
+      label: Language(s)
+      description: Which programming language(s) does this server support?
+      placeholder: "Kotlin, Java"
+    validations:
+      required: true
+
+  - type: input
+    id: server-name
+    attributes:
+      label: Server name
+      description: The name of the language server binary
+      placeholder: "kotlin-language-server"
+    validations:
+      required: true
+
+  - type: input
+    id: homepage
+    attributes:
+      label: Homepage / repository
+      description: Link to the server's GitHub repo or documentation
+    validations:
+      required: true
+
+  - type: input
+    id: command
+    attributes:
+      label: Startup command
+      description: Full command to start the server in LSP stdio mode
+      placeholder: 'kotlin-language-server'
+    validations:
+      required: true
+
+  - type: input
+    id: extensions
+    attributes:
+      label: File extensions
+      placeholder: ".kt, .kts"
+    validations:
+      required: true
+
+  - type: input
+    id: root-markers
+    attributes:
+      label: Root marker files
+      description: Files that indicate a project root (e.g. build files)
+      placeholder: "build.gradle, build.gradle.kts, pom.xml"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: tested
+    attributes:
+      label: Have you tested this with lsp-mcp?
+      options:
+        - label: Yes, I have tested this server with lsp-mcp and it works

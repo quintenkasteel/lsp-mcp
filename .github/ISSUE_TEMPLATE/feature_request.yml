@@ -1,0 +1,45 @@
+name: Feature Request
+description: Suggest a new tool, improvement, or capability
+labels: [enhancement]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion! Describe the use case clearly so we can evaluate it.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the use case or workflow that is currently not possible or painful.
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe what you would like to happen. If this maps to a specific LSP method, mention it.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds you've tried or other approaches you considered.
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind of change
+      options:
+        - New MCP tool (maps to an LSP method)
+        - Improvement to existing tool output
+        - New subcommand or CLI option
+        - Performance improvement
+        - Documentation
+        - Other
+    validations:
+      required: true

@@ -6,9 +6,10 @@ description = "LSP to MCP bridge — connect any language server to Claude and o
 license     = "MIT OR Apache-2.0"
 repository  = "https://github.com/quinten-janssen/lsp-mcp"
 homepage    = "https://github.com/quinten-janssen/lsp-mcp"
-keywords    = ["mcp", "lsp", "language-server", "ai", "claude"]
+keywords    = ["mcp", "lsp", "language-server", "code-intelligence", "ai-agent"]
 categories  = ["development-tools", "command-line-utilities"]
 readme      = "README.md"
+documentation = "https://github.com/quinten-janssen/lsp-mcp#readme"
 
 [[bin]]
 name = "lsp-mcp"
@@ -18,14 +19,17 @@ path = "src/main.rs"
 anyhow    = "1"
 clap      = { version = "4", features = ["derive"] }
 hex       = "0.4"
+moka      = { version = "0.12", features = ["future"] }
 serde     = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2      = "0.10"
 tokio     = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 toml      = "1"
 tracing   = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url       = "2"
+uuid      = { version = "1", features = ["v4"] }
 
 [profile.release]
 opt-level = 3
