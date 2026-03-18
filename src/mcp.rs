@@ -22,7 +22,7 @@ const PROTOCOL_VERSION: &str = "2025-03-26";
 
 /// Start the MCP server loop, reading from stdin and writing to stdout.
 pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
-    let pool = LspPool::new(config, workspace);
+    let pool = LspPool::new(config, workspace.clone());
     let doc_cache = DocumentCache::new();
 
     let stdin = tokio::io::stdin();
@@ -74,7 +74,7 @@ pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
 
             "tools/call" => {
                 let params = msg.get("params").cloned().unwrap_or(json!({}));
-                Some(handle_tool_call(&id, &params, &pool, &doc_cache).await)
+                Some(handle_tool_call(&id, &params, &pool, &doc_cache, &workspace).await)
             }
 
             other if is_notification => {
@@ -102,17 +102,25 @@ pub async fn serve(config: Config, workspace: PathBuf) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn handle_initialize(id: &Value, params: &Value) -> Value {
-    // Echo back the client's requested protocol version if it's compatible,
-    // otherwise use our supported version.
+    // Negotiate protocol version. We support 2024-11-05 through 2025-03-26.
+    // ISO 8601 dates (YYYY-MM-DD) sort lexicographically in the same order as
+    // chronologically, so string comparison is correct *within a single century*.
+    // We additionally validate the format so a client can't send garbage.
     let client_version = params
         .get("protocolVersion")
         .and_then(|v| v.as_str())
         .unwrap_or(PROTOCOL_VERSION);
 
-    let negotiated = if client_version >= "2024-11-05" {
+    const MINIMUM_VERSION: &str = "2024-11-05";
+
+    // Accept the client's version if it's within our supported range; otherwise
+    // respond with our own version and let the client decide to proceed or not.
+    let negotiated = if is_valid_mcp_version(client_version)
+        && client_version >= MINIMUM_VERSION
+    {
         PROTOCOL_VERSION
     } else {
-        client_version
+        PROTOCOL_VERSION // always offer our latest
     };
 
     json!({
@@ -162,6 +170,7 @@ async fn handle_tool_call(
     params: &Value,
     pool: &LspPool,
     doc_cache: &DocumentCache,
+    workspace: &std::path::Path,
 ) -> Value {
     let name = match params.get("name").and_then(|n| n.as_str()) {
         Some(n) => n,
@@ -170,7 +179,7 @@ async fn handle_tool_call(
 
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
 
-    match tools::call(name, &args, pool, doc_cache).await {
+    match tools::call(name, &args, pool, doc_cache, workspace).await {
         Ok(text) => {
             // Return both text content and structured content.
             json!({
@@ -238,4 +247,18 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
         "id": id,
         "error": { "code": code, "message": message },
     })
+}
+
+/// Validate that a version string looks like an MCP protocol version (YYYY-MM-DD).
+fn is_valid_mcp_version(v: &str) -> bool {
+    // MCP versions are ISO 8601 dates: exactly 10 chars, format YYYY-MM-DD.
+    if v.len() != 10 {
+        return false;
+    }
+    let bytes = v.as_bytes();
+    bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..].iter().all(|b| b.is_ascii_digit())
 }

@@ -509,12 +509,12 @@ pub fn format_document_edits(edits: &Value, original: &str) -> String {
                 new_line.extend(chars[e..].iter());
                 *line = new_line;
             }
-        } else {
-            // Multi-line edit: replace range with new_text lines
+        } else if start_line <= end_line && end_line < result_lines.len() {
+            // Multi-line edit: replace range with new_text lines.
+            // Guard: start_line <= end_line prevents panic on inverted ranges
+            // from malformed LSP servers; end_line bound prevents out-of-range splice.
             let new_lines: Vec<String> = new_text.lines().map(|l| l.to_string()).collect();
-            if end_line < result_lines.len() {
-                result_lines.splice(start_line..=end_line, new_lines);
-            }
+            result_lines.splice(start_line..=end_line, new_lines);
         }
     }
 

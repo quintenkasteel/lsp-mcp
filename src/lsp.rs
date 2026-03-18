@@ -3,16 +3,15 @@
 //! Spawns a language server process and communicates with it over stdio using
 //! the LSP wire format (Content-Length framed JSON-RPC 2.0).
 //!
-//! Handles:
-//! - Initialization handshake (initialize / initialized)
-//! - Routing server responses to the correct pending request channel
-//! - Storing push diagnostics (textDocument/publishDiagnostics)
-//! - Replying to server-initiated requests (workspace/configuration, etc.)
-//! - Document open/sync lifecycle
+//! Correctness guarantees:
+//! - Pending request map is always cleaned up on timeout or server death.
+//! - Message size is bounded (100 MB hard limit) to prevent OOM.
+//! - Initialization has a dedicated 30-second timeout.
+//! - Server death is propagated to all pending requesters.
+//! - Write channel is bounded to prevent unbounded queue growth.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -22,23 +21,45 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::config::ServerConfig;
+use crate::document::DocumentCache;
+
+/// Maximum size of a single LSP message body (100 MB).
+const MAX_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
+
+/// Default request timeout.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bound on the write channel. If the LSP server falls this far behind, we
+/// apply backpressure rather than growing the queue without limit.
+const WRITE_CHANNEL_CAPACITY: usize = 256;
 
 /// A connected LSP client for a single language server.
 pub struct LspClient {
     /// Channel to send outgoing JSON-RPC messages to the writer task.
-    writer_tx: mpsc::UnboundedSender<Value>,
-    /// Map from request id to response oneshot channel.
+    writer_tx: mpsc::Sender<Value>,
+    /// Map from request id → response channel.
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
-    /// Auto-incrementing request id.
+    /// Monotonically increasing request id.
     next_id: Arc<AtomicI64>,
     /// Push diagnostics from the server, keyed by file URI.
     pub diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    /// Keep the child alive for the duration of the client.
+    /// Keep the child alive for our lifetime.
     _child: Child,
 }
 
+// Needed because Child contains raw pointers.
+// SAFETY: we never share `_child` across threads; it is only dropped on the
+// owning thread when the `LspClient` is dropped.
+unsafe impl Send for LspClient {}
+unsafe impl Sync for LspClient {}
+
+use std::collections::HashMap;
+
 impl LspClient {
-    /// Spawn and initialize an LSP server, returning a ready-to-use client.
+    /// Spawn and fully initialize an LSP server, returning a ready-to-use client.
+    ///
+    /// Fails if the process cannot be spawned, or if the `initialize` handshake
+    /// does not complete within 30 seconds.
     pub async fn start(cfg: &ServerConfig, workspace_root: &Path) -> Result<Self> {
         let mut cmd = Command::new(&cfg.command[0]);
         cmd.args(&cfg.command[1..])
@@ -49,7 +70,7 @@ impl LspClient {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("Failed to spawn LSP server: {}", cfg.command.join(" ")))?;
+            .with_context(|| format!("Failed to spawn: {}", cfg.command.join(" ")))?;
 
         let stdin: ChildStdin = child.stdin.take().context("no stdin")?;
         let stdout: ChildStdout = child.stdout.take().context("no stdout")?;
@@ -60,15 +81,13 @@ impl LspClient {
         let diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        let (writer_tx, writer_rx) = mpsc::unbounded_channel::<Value>();
+        let (writer_tx, writer_rx) = mpsc::channel::<Value>(WRITE_CHANNEL_CAPACITY);
 
-        // Spawn writer task: takes messages from the channel and writes them to stdin.
         tokio::spawn(writer_task(stdin, writer_rx));
-
-        // Spawn stderr logger task.
         tokio::spawn(stderr_task(stderr));
 
-        // Spawn reader task: reads LSP messages and routes them.
+        // Reader task: routes server messages. When it exits (server died),
+        // it drains the pending map so all waiters get an error immediately.
         let pending_clone = Arc::clone(&pending);
         let diag_clone = Arc::clone(&diagnostics);
         let tx_clone = writer_tx.clone();
@@ -92,52 +111,55 @@ impl LspClient {
             _child: child,
         };
 
-        // LSP handshake.
-        client.initialize(workspace_root).await?;
+        // Initialize with a hard timeout so a bad server can't stall the pool.
+        tokio::time::timeout(Duration::from_secs(30), client.initialize(workspace_root))
+            .await
+            .with_context(|| {
+                format!(
+                    "LSP server '{}' did not respond to initialize within 30s",
+                    cfg.name
+                )
+            })??;
 
         Ok(client)
     }
 
-    /// Send the LSP initialize/initialized handshake.
+    /// Send the initialize / initialized handshake.
     async fn initialize(&self, workspace_root: &Path) -> Result<()> {
         let root_uri = path_to_uri(workspace_root)?;
 
-        let _result = self
-            .request(
-                "initialize",
-                json!({
-                    "processId": std::process::id(),
-                    "clientInfo": {
-                        "name": "lsp-mcp",
-                        "version": env!("CARGO_PKG_VERSION"),
-                    },
-                    "rootUri": root_uri,
-                    "workspaceFolders": [{
-                        "uri": root_uri,
-                        "name": workspace_root
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("workspace"),
-                    }],
-                    "capabilities": client_capabilities(),
-                    "trace": "off",
-                }),
-            )
-            .await?;
+        self.request(
+            "initialize",
+            json!({
+                "processId": std::process::id(),
+                "clientInfo": {
+                    "name": "lsp-mcp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "rootUri": root_uri,
+                "workspaceFolders": [{
+                    "uri": root_uri,
+                    "name": workspace_root
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("workspace"),
+                }],
+                "capabilities": client_capabilities(),
+                "trace": "off",
+            }),
+        )
+        .await?;
 
-        // After receiving the initialize response, send initialized.
-        self.notify(
-            "initialized",
-            json!({}),
-        )?;
-
+        self.notify("initialized", json!({}))?;
         Ok(())
     }
 
     /// Send a JSON-RPC request and await its response.
     ///
-    /// Times out after 30 seconds. Returns the `result` field of the response,
-    /// or an error if the server returned an error or the request timed out.
+    /// - Times out after 30 seconds. The pending entry is removed on timeout
+    ///   so no memory is leaked.
+    /// - Returns an error if the server sent a JSON-RPC error response.
+    /// - Returns an error if the server disconnected while waiting.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -156,21 +178,36 @@ impl LspClient {
 
         self.writer_tx
             .send(msg)
-            .map_err(|_| anyhow::anyhow!("LSP writer channel closed"))?;
-
-        let response = tokio::time::timeout(Duration::from_secs(30), rx)
             .await
-            .with_context(|| format!("LSP request timed out: {method}"))?
-            .map_err(|_| anyhow::anyhow!("LSP response channel dropped"))?;
+            .map_err(|_| anyhow::anyhow!("LSP writer channel closed (server may have crashed)"))?;
 
-        if let Some(error) = response.get("error") {
-            bail!("LSP error for {method}: {error}");
+        match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
+            Ok(Ok(response)) => {
+                // Check for JSON-RPC error (ignore `"error": null` from some servers).
+                if let Some(err) = response.get("error") {
+                    if !err.is_null() {
+                        bail!("LSP error for {method}: {err}");
+                    }
+                }
+                Ok(response["result"].clone())
+            }
+            Ok(Err(_)) => {
+                // Sender dropped — reader task died (server crashed).
+                bail!("LSP server disconnected while waiting for response to {method}")
+            }
+            Err(_) => {
+                // Timeout — remove the stale pending entry to prevent leaking.
+                let mut pending = self.pending.lock().await;
+                pending.remove(&id);
+                bail!(
+                    "LSP request timed out after {}s: {method}",
+                    REQUEST_TIMEOUT.as_secs()
+                )
+            }
         }
-
-        Ok(response["result"].clone())
     }
 
-    /// Send a JSON-RPC notification (no response expected).
+    /// Send a JSON-RPC notification (fire-and-forget, no response expected).
     pub fn notify(&self, method: &str, params: Value) -> Result<()> {
         let msg = json!({
             "jsonrpc": "2.0",
@@ -178,64 +215,65 @@ impl LspClient {
             "params": params,
         });
         self.writer_tx
-            .send(msg)
-            .map_err(|_| anyhow::anyhow!("LSP writer channel closed"))
+            .try_send(msg)
+            .map_err(|e| anyhow::anyhow!("LSP notify failed ({method}): {e}"))
     }
 
-    /// Ensure a document is open and synced with the LSP server.
+    /// Ensure a file is open and its content is current in the LSP server.
     ///
-    /// Reads the file from disk. If the server hasn't seen it yet, sends
-    /// `textDocument/didOpen`. If the content has changed since last sync,
-    /// sends `textDocument/didChange` with the full new content.
+    /// Reads the file from disk. If the server has not seen this file yet,
+    /// sends `textDocument/didOpen`. If the content changed since last sync,
+    /// sends `textDocument/didChange` (full text, no incremental sync).
     ///
-    /// Returns the file URI and the content that was sent.
+    /// The `DocumentCache` lock is held only for brief hash get/set operations,
+    /// never across I/O or channel sends.
+    ///
+    /// Returns the file URI.
     pub async fn ensure_open(
         &self,
         path: &Path,
         language_id: &str,
-        doc_state: &mut HashMap<String, String>,
-    ) -> Result<(String, String)> {
+        server_name: &str,
+        doc_cache: &DocumentCache,
+    ) -> Result<String> {
         let uri = path_to_uri(path)?;
+
         let content = tokio::fs::read_to_string(path)
             .await
-            .with_context(|| format!("Cannot read file: {}", path.display()))?;
+            .with_context(|| format!("Cannot read {}", path.display()))?;
 
-        match doc_state.get(&uri) {
-            None => {
-                // First time: didOpen
-                self.notify(
-                    "textDocument/didOpen",
-                    json!({
-                        "textDocument": {
-                            "uri": uri,
-                            "languageId": language_id,
-                            "version": 1,
-                            "text": content,
-                        }
-                    }),
-                )?;
-                doc_state.insert(uri.clone(), content_hash(&content));
-            }
-            Some(last_hash) if *last_hash != content_hash(&content) => {
-                // Content changed: didChange with full text
-                self.notify(
-                    "textDocument/didChange",
-                    json!({
-                        "textDocument": {
-                            "uri": uri,
-                            "version": 2,
-                        },
-                        "contentChanges": [{ "text": content }],
-                    }),
-                )?;
-                doc_state.insert(uri.clone(), content_hash(&content));
-            }
-            Some(_) => {
-                // Already synced, nothing to do.
-            }
+        let new_hash = content_hash(&content);
+        let old_hash = doc_cache.get(server_name, &uri).await;
+
+        if old_hash.as_deref() == Some(&new_hash) {
+            // Already synced and unchanged.
+            return Ok(uri);
         }
 
-        Ok((uri, content))
+        if old_hash.is_none() {
+            self.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": language_id,
+                        "version": 1,
+                        "text": content,
+                    }
+                }),
+            )?;
+        } else {
+            self.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": 2 },
+                    "contentChanges": [{ "text": content }],
+                }),
+            )?;
+        }
+
+        doc_cache.set(server_name, uri.clone(), new_hash).await;
+        Ok(uri)
     }
 }
 
@@ -243,33 +281,42 @@ impl LspClient {
 // Background tasks
 // ---------------------------------------------------------------------------
 
-/// Reads raw LSP messages from the server's stdout and routes them.
+/// Reads LSP messages from the server's stdout and routes them.
+///
+/// When the stream ends (server exits/crashes), drains the pending map so all
+/// in-flight requests immediately receive an error instead of hanging.
 async fn reader_task(
     mut reader: BufReader<ChildStdout>,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    writer_tx: mpsc::UnboundedSender<Value>,
+    writer_tx: mpsc::Sender<Value>,
     server_name: String,
 ) {
     loop {
         match read_message(&mut reader).await {
             Ok(msg) => {
-                route_message(msg, &pending, &diagnostics, &writer_tx, &server_name).await;
+                route_message(&msg, &pending, &diagnostics, &writer_tx, &server_name).await;
             }
             Err(e) => {
-                tracing::warn!(server = %server_name, "LSP reader error: {e}");
+                tracing::warn!(server = %server_name, "LSP reader exiting: {e}");
                 break;
             }
         }
     }
+
+    // Server is gone — wake all pending requests with a disconnection error so
+    // they can fail fast instead of waiting for the 30s request timeout.
+    let mut map = pending.lock().await;
+    map.clear(); // Dropping each Sender causes its Receiver to return Err(RecvError).
+    tracing::debug!(server = %server_name, "Cleared {} pending requests after disconnect", map.len());
 }
 
-/// Route a single incoming LSP message.
+/// Route a single incoming LSP message to the appropriate handler.
 async fn route_message(
-    msg: Value,
+    msg: &Value,
     pending: &Arc<Mutex<HashMap<i64, oneshot::Sender<Value>>>>,
     diagnostics: &Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    writer_tx: &mpsc::UnboundedSender<Value>,
+    writer_tx: &mpsc::Sender<Value>,
     server_name: &str,
 ) {
     let has_id = msg.get("id").is_some();
@@ -284,41 +331,32 @@ async fn route_message(
             if let Some(id) = msg["id"].as_i64() {
                 let mut map = pending.lock().await;
                 if let Some(tx) = map.remove(&id) {
-                    let _ = tx.send(msg);
+                    let _ = tx.send(msg.clone());
                 }
             }
         }
 
-        // Server-initiated request (needs a response from us).
-        (true, Some(ref method)) => {
+        // Server-initiated request — respond immediately.
+        (true, Some(ref m)) => {
             let id = msg["id"].clone();
-            let result = server_request_result(method);
-            let _ = writer_tx.send(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result,
-            }));
+            let result = server_request_result(m);
+            let _ = writer_tx
+                .try_send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
         }
 
-        // Push notification from the server.
-        (false, Some(ref method)) => match method.as_str() {
+        // Push notification from server.
+        (false, Some(ref m)) => match m.as_str() {
             "textDocument/publishDiagnostics" => {
                 if let Some(params) = msg.get("params") {
-                    let uri = params["uri"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
+                    let uri = params["uri"].as_str().unwrap_or("").to_string();
                     let diags = params["diagnostics"]
                         .as_array()
                         .cloned()
                         .unwrap_or_default();
-                    let mut map = diagnostics.lock().await;
-                    map.insert(uri, diags);
+                    diagnostics.lock().await.insert(uri, diags);
                 }
             }
-            m if m.starts_with("$/") => {
-                // Protocol-optional notifications, safe to ignore.
-            }
+            other if other.starts_with("$/") => {}
             other => {
                 tracing::debug!(server = %server_name, "Unhandled notification: {other}");
             }
@@ -328,7 +366,7 @@ async fn route_message(
     }
 }
 
-/// Return an appropriate result for common server-initiated requests.
+/// Respond to common server-initiated requests.
 fn server_request_result(method: &str) -> Value {
     match method {
         "workspace/configuration" => json!([null]),
@@ -341,10 +379,7 @@ fn server_request_result(method: &str) -> Value {
 }
 
 /// Takes messages from the channel and writes them to the server's stdin.
-async fn writer_task(
-    mut stdin: ChildStdin,
-    mut rx: mpsc::UnboundedReceiver<Value>,
-) {
+async fn writer_task(mut stdin: ChildStdin, mut rx: mpsc::Receiver<Value>) {
     while let Some(msg) = rx.recv().await {
         match serde_json::to_string(&msg) {
             Ok(body) => {
@@ -359,39 +394,34 @@ async fn writer_task(
                     break;
                 }
             }
-            Err(e) => {
-                tracing::error!("Failed to serialize LSP message: {e}");
-            }
+            Err(e) => tracing::error!("Failed to serialize LSP message: {e}"),
         }
     }
 }
 
-/// Logs lines from the server's stderr.
-async fn stderr_task(
-    stderr: tokio::process::ChildStderr,
-) {
+/// Logs lines from the server's stderr at DEBUG level.
+async fn stderr_task(stderr: tokio::process::ChildStderr) {
     let mut reader = BufReader::new(stderr);
     let mut line = String::new();
     loop {
         line.clear();
         match reader.read_line(&mut line).await {
             Ok(0) | Err(_) => break,
-            Ok(_) => {
-                tracing::debug!("[lsp stderr] {}", line.trim_end());
-            }
+            Ok(_) => tracing::debug!("[lsp stderr] {}", line.trim_end()),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Wire format helpers
+// Wire format
 // ---------------------------------------------------------------------------
 
-/// Read a single Content-Length–framed LSP message from the reader.
+/// Read a single Content-Length–framed LSP message.
+///
+/// Enforces a 100 MB size limit to prevent allocation-based DoS.
 async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Value> {
     let mut content_length: Option<usize> = None;
 
-    // Read headers until we hit a blank line.
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
@@ -403,14 +433,22 @@ async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Value> {
             break;
         }
         if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = Some(rest.trim().parse::<usize>().context("invalid Content-Length")?);
+            content_length =
+                Some(rest.trim().parse::<usize>().context("invalid Content-Length")?);
         }
     }
 
     let length = content_length.context("LSP message missing Content-Length header")?;
+
+    if length > MAX_MESSAGE_BYTES {
+        bail!(
+            "LSP message too large: {length} bytes (limit {MAX_MESSAGE_BYTES}). \
+             The server may be misbehaving."
+        );
+    }
+
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).await?;
-
     Ok(serde_json::from_slice(&body)?)
 }
 
@@ -418,21 +456,20 @@ async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Value> {
 // Utilities
 // ---------------------------------------------------------------------------
 
-/// Convert a filesystem path to an LSP `file://` URI string.
+/// Convert a filesystem path to a `file://` URI string.
 pub fn path_to_uri(path: &Path) -> Result<String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
-    // Canonicalize resolves symlinks, but the path must exist.
     let canonical = abs.canonicalize().unwrap_or(abs);
     url::Url::from_file_path(&canonical)
         .map(|u| u.to_string())
-        .map_err(|_| anyhow::anyhow!("Cannot convert path to URI: {}", canonical.display()))
+        .map_err(|_| anyhow::anyhow!("Cannot convert to URI: {}", canonical.display()))
 }
 
-/// Convert an LSP `file://` URI to a filesystem path string.
+/// Convert a `file://` URI to a filesystem path string.
 pub fn uri_to_path(uri: &str) -> Result<String> {
     let url = url::Url::parse(uri).context("invalid URI")?;
     url.to_file_path()
@@ -448,7 +485,7 @@ fn content_hash(content: &str) -> String {
     hex::encode(h.finalize())
 }
 
-/// The subset of LSP client capabilities that lsp-mcp supports.
+/// The LSP client capabilities declared to the server.
 fn client_capabilities() -> Value {
     json!({
         "workspace": {
@@ -493,6 +530,7 @@ fn client_capabilities() -> Value {
                 "relatedInformation": true,
                 "versionSupport": false,
             },
+            "callHierarchy": { "dynamicRegistration": false },
         },
         "window": {
             "showMessage": {},
